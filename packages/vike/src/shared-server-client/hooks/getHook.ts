@@ -4,6 +4,7 @@ export { getHookFromPageConfig }
 export { getHookFromPageConfigGlobal }
 export { getHooksFromPageConfigGlobalCumulative }
 export { getHook_setIsPrerenderering }
+export { getHookTimeout }
 export type { HookInternal }
 export type { HookLoc }
 export type { HookTimeout }

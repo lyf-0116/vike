@@ -105,7 +105,7 @@ Paths below are relative to https://vike.dev (e.g. `/data-fetching` → https://
 - /csp — `+csp` Content Security Policy nonce (`nonce: true` or callback), per-request nonce, `script-src`; `sri: true` Subresource Integrity: build-time SHA-384 `integrity` + `crossorigin` on injected `<script>`/`<link>` (stylesheet, modulepreload), production only, not for `import()` upon client-side navigation; beta
 - /redirects — `+redirects` permanent 301s, route params `@id`, glob wildcards, external URLs, server-only (not client nav), link aliasing
 - /passToClient — `+passToClient` which `pageContext`/`globalContext` props serialize to client, dot-notation nesting, `@brillout/json-serializer` (class prototypes lost), streaming `Promise`/`ReadableStream`/async iterable values
-- /hooksTimeout — `+hooksTimeout` slow-hook warn/error thresholds (default 4s/30s), per-hook, `false` disables (discouraged in prod)
+- /hooksTimeout — `+hooksTimeout` slow-hook warn/error thresholds (default 4s/30s), per-hook, `false` disables (discouraged in prod); error timeout aborts the hook's `pageContext.abortSignal` (releasing signal-aware fetches) and bounds client navigations; timed-out renders answer 5xx with `Cache-Control: no-store`
 
 ## Integrations
 

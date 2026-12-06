@@ -11,10 +11,12 @@ export { isUserHookError }
 export type { PageContextExecHook }
 export type { HookPublic }
 
-import { assert, getProjectError, assertWarning, assertUsage } from '../../utils/assert.js'
+import { assert, assertWarning, assertUsage } from '../../utils/assert.js'
 import { getGlobalObject } from '../../utils/getGlobalObject.js'
 import { humanizeTime } from '../../utils/humanizeTime.js'
 import { isObject } from '../../utils/isObject.js'
+import { linkAbortSignals } from '../../utils/linkAbortSignals.js'
+import { createHookTimeoutError } from './hookTimeoutError.js'
 import type { PageContextClient, PageContextServer } from '../../types/PageContext.js'
 import type { HookInternal, HookLoc } from './getHook.js'
 import type { PageContextConfig } from '../getPageFiles.js'
@@ -31,7 +33,7 @@ type HookWithResult = HookInternal & {
   hookReturn: unknown
 }
 
-type PageContextExecHook = PageContextPublicMinimum
+type PageContextExecHook = PageContextPublicMinimum & { abortSignal?: AbortSignal }
 
 async function execHook<PageContext extends PageContextExecHook & PageContextConfig>(
   hookName: HookName,
@@ -65,12 +67,7 @@ async function execHookList<PageContext extends PageContextExecHook>(
   const pageContextPublic = getPageContextPublic(pageContext)
   const hooksWithResult = await Promise.all(
     hooks.map(async (hook) => {
-      const hookReturn = await execHookBaseAsync(
-        () => hook.hookFn(pageContextPublic),
-        hook,
-        pageContext._globalContext,
-        pageContextPublic,
-      )
+      const hookReturn = await execHookBaseAsync(hook.hookFn, hook, pageContext._globalContext, pageContextPublic)
       return { ...hook, hookReturn }
     }),
   )
@@ -129,7 +126,7 @@ function execHookSingleSync<PageContext extends PageContextExecHook>(
 }
 
 function execHookBaseAsync<HookReturn>(
-  hookFnCaller: () => HookReturn,
+  hookFn: HookInternal['hookFn'] | (() => HookReturn),
   hook: Omit<HookInternal, 'hookFn'>,
   globalContext: GlobalContextPublicMinimum,
   pageContextPublic: null | PageContextExecHook,
@@ -140,14 +137,42 @@ function execHookBaseAsync<HookReturn>(
     hookTimeout: { error: timeoutErr, warning: timeoutWarn },
   } = hook
 
+  // A timeout must fire an abort signal so cooperative hooks (e.g. `fetch(url, { signal: pageContext.abortSignal })`)
+  // release their upstream connection instead of leaking it until the slow API recovers.
+  // - The controller is linked to the request/navigation signal: a client disconnect or a newer navigation aborts it too.
+  const parentSignal = pageContextPublic?.abortSignal
+  const timeoutController = linkAbortSignals(parentSignal ? [parentSignal] : [])
+  // Expose the linked signal to the hook as `pageContext.abortSignal` via a per-execution proxy.
+  // - A proxy (not a temporary property mutation) keeps concurrent hooks in execHookList() isolated: they share the
+  //   underlying pageContext but each sees its own signal, and the shared object is never mutated.
+  const hookPageContext =
+    pageContextPublic && parentSignal
+      ? new Proxy(pageContextPublic, {
+          get(target, prop, receiver) {
+            if (prop === 'abortSignal') return timeoutController.signal
+            return Reflect.get(target, prop, receiver)
+          },
+        })
+      : pageContextPublic
+  // The hook must be invoked with the wrapped context (not the original public proxy captured by a caller closure),
+  // otherwise it would read the unwrapped request/navigation signal instead of the timeout-linked one.
+  const hookFnCaller: () => HookReturn = pageContextPublic
+    ? () => (hookFn as HookInternal['hookFn'])(hookPageContext as PageContextExecHook) as HookReturn
+    : (hookFn as () => HookReturn)
+
   let resolve!: (ret: HookReturn) => void
   let reject!: (err: unknown) => void
+  let settled = false
   const promise = new Promise<HookReturn>((resolve_, reject_) => {
     resolve = (ret) => {
+      if (settled) return
+      settled = true
       clearTimeouts()
       resolve_(ret)
     }
     reject = (err) => {
+      if (settled) return
+      settled = true
       clearTimeouts()
       reject_(err)
     }
@@ -171,16 +196,14 @@ function execHookBaseAsync<HookReturn>(
   const currentTimeoutErr =
     isNotDisabled(timeoutErr) &&
     setTimeout(() => {
-      const err = getProjectError(
-        `The ${hookName}() hook defined by ${hookFilePath} timed out: it didn't finish after ${humanizeTime(
-          timeoutErr,
-        )} (https://vike.dev/hooksTimeout)`,
-      )
+      // Fire the hook-facing signal first (releases the hook's in-flight work), then reject with a recognizable error
+      timeoutController.abort()
+      const err = createHookTimeoutError(hookName, hookFilePath, timeoutErr)
       reject(err)
     }, timeoutErr)
   ;(async () => {
     try {
-      const ret = await execHookBase(hookFnCaller, hook, globalContext, pageContextPublic)
+      const ret = await execHookBase(hookFnCaller, hook, globalContext, hookPageContext)
       resolve(ret)
     } catch (err) {
       if (isObject(err)) {

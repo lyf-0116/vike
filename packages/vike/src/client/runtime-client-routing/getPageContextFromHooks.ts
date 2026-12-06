@@ -29,6 +29,8 @@ import { execHookGuard } from '../../shared-server-client/route/execHookGuard.js
 import { AbortRender, isAbortPageContext } from '../../shared-server-client/route/abort.js'
 import { pageContextInitIsPassedToClient } from '../../shared-server-client/misc/pageContextInitIsPassedToClient.js'
 import { execHook } from '../../shared-server-client/hooks/execHook.js'
+import { getHookTimeout } from '../../shared-server-client/hooks/getHook.js'
+import { fetchWithTimeout } from './fetchWithTimeout.js'
 import type { HookName } from '../../types/Config.js'
 import type { PageContextCreatedClient } from './createPageContextClient.js'
 import type { PageContextBegin } from './renderPageClient.js'
@@ -240,6 +242,19 @@ function getHookEnv(
   return hookEnv
 }
 
+// Resolve the effective `data()` error timeout on the client, honoring the user's `hooksTimeout` setting (incl. `false`).
+function getDataErrorTimeout(pageContext: unknown): number | false {
+  const { pageId, _globalContext } = (pageContext ?? {}) as {
+    pageId?: string
+    _globalContext?: GlobalContextClientInternal
+  }
+  if (!pageId || !_globalContext) return getHookTimeout(undefined, 'data').error
+  const pageConfig = getPageConfig(pageId, _globalContext._pageConfigs)
+  const hooksTimeout = getConfigValueRuntime(pageConfig, 'hooksTimeout')?.value
+  const { error } = getHookTimeout(hooksTimeout, 'data')
+  return error === false ? false : error
+}
+
 // The error page's pageContext
 async function getPageContextFromHooksServer_errorPage(
   pageContext: {
@@ -292,7 +307,11 @@ async function fetchPageContextFromServer(
 
   // Navigating away aborts the request, including the streamed values that are still pending
   // - https://vike.dev/passToClient#streaming
-  const response = await fetch(pageContextUrl, { signal: pageContext.abortSignal })
+  // A watchdog bounds the request so a flaky endpoint cannot make a Client Routing navigation spin forever.
+  // - Prefetching is not bounded: hovering a link failing late is harmless and a prefetch must never compete with real navigations.
+  const response = pageContext.isPrefetch
+    ? await fetch(pageContextUrl, { signal: pageContext.abortSignal })
+    : await fetchWithTimeout(pageContextUrl, pageContext.abortSignal, getDataErrorTimeout(pageContext))
 
   // Assert Content-Type
   const contentType = response.headers.get('content-type')

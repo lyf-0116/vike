@@ -15,6 +15,27 @@ type HooksTimeout = false | Record<string, HookTimeout>
 
 If a <Link href="/hooks">hook</Link> returns a promise that takes too much time to resolve, then Vike logs an error and your <Link href="/error-page">error page</Link> is rendered.
 
+## Abort signal & connections
+
+When the error timeout fires, Vike aborts the <Link href="/pageContext">`pageContext.abortSignal`</Link> seen by the hook. A cooperative hook passes that signal to its upstream calls so their connections are released instead of leaking until the slow server recovers:
+
+```js
+// +data.js
+export default async (pageContext) => {
+  // Aborted when the hook times out, the client disconnects, or a newer navigation starts
+  const response = await fetch('https://slow-api.example.com', { signal: pageContext.abortSignal })
+  return response.json()
+}
+```
+
+The timeout signal is linked to the request/navigation signal, so a client disconnect or a newer navigation aborts the same work. A hook that ignores its signal cannot be forcibly canceled (JavaScript has no thread cancellation), but its result is discarded once the timeout fires.
+
+On the client, the `.pageContext.json` fetch of a Client Routing navigation is bounded by the same `data` error timeout, so a flaky endpoint cannot make a navigation spin forever: the navigation fails and the error page is rendered.
+
+## Caching
+
+A render that fails because of a timeout answers with a 5xx status and `Cache-Control: no-store, max-age=0`, overriding any page-level `cacheControl`. A timed-out (or otherwise failed) response is therefore never cached, while successful responses keep their configured `Cache-Control`.
+
 <CodeBlockTransformer lineBreak="white-space">
 ```bash
 # Vike first logs a warning (still awaiting your hook)
